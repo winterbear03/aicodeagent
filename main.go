@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -32,6 +33,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"gorm.io/gorm"
 )
 
 // ========== Prometheus 指标 ==========
@@ -89,7 +91,7 @@ func (t CodeGenTool) Name() string        { return "code_generator" }
 func (t CodeGenTool) Description() string { return "调用大模型生成代码" }
 func (t CodeGenTool) Execute(ctx context.Context, input string) (string, error) {
 	history := getConversationHistory(t.ConversationID)
-	code := callZhipuAIWithHistory(input, history)
+	code := callZhipuAIWithHistory(ctx, input, history)
 	if code == "" || strings.HasPrefix(code, "[ERROR]") || strings.HasPrefix(code, "AI returned empty") {
 		return code, nil
 	}
@@ -111,7 +113,7 @@ func getConversationHistory(convID string) []map[string]string {
 	return history
 }
 
-func callZhipuAIWithHistory(prompt string, history []map[string]string) string {
+func callZhipuAIWithHistory(ctx context.Context, prompt string, history []map[string]string) string {
 	apiKey := os.Getenv("ZHIPU_API_KEY")
 	if apiKey == "" {
 		return "[ERROR] ZHIPU_API_KEY not set"
@@ -128,7 +130,7 @@ func callZhipuAIWithHistory(prompt string, history []map[string]string) string {
 		"temperature": 0.3,
 	}
 	data, _ := json.Marshal(reqBody)
-	req, _ := http.NewRequest("POST", "https://open.bigmodel.cn/api/paas/v4/chat/completions", bytes.NewBuffer(data))
+	req, _ := http.NewRequestWithContext(ctx, "POST", "https://open.bigmodel.cn/api/paas/v4/chat/completions", bytes.NewBuffer(data))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
@@ -482,7 +484,7 @@ func (a *Agent) executeWorkflow(ctx context.Context, convID string) (string, err
 		Name: "gen-backend",
 		Action: func(ctx context.Context, state map[string]any) (map[string]any, error) {
 			history := getConversationHistory(convID)
-			code := callZhipuAIWithHistory("用 Gin 生成一个简单的 RESTful API", history)
+			code := callZhipuAIWithHistory(ctx, "用 Gin 生成一个简单的 RESTful API", history)
 			state["backend"] = code
 			return state, nil
 		},
@@ -492,7 +494,7 @@ func (a *Agent) executeWorkflow(ctx context.Context, convID string) (string, err
 		DependsOn: []string{"gen-backend"},
 		Action: func(ctx context.Context, state map[string]any) (map[string]any, error) {
 			history := getConversationHistory(convID)
-			code := callZhipuAIWithHistory("用 Vue 3 生成一个数据展示页面", history)
+			code := callZhipuAIWithHistory(ctx, "用 Vue 3 生成一个数据展示页面", history)
 			state["frontend"] = code
 			return state, nil
 		},
@@ -611,72 +613,92 @@ func startMCPServer(r *gin.Engine, ag *Agent) {
 var (
 	ag        *Agent
 	wsManager *websocket.Manager
-	taskQueue = make(chan models.Task, 100)
-	wg        sync.WaitGroup
+	pool      *taskPool
 )
 
-func startWorker() {
-	for i := 0; i < 5; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for task := range taskQueue {
-				database.DB.Model(&task).Update("status", "processing")
-				cache.SetTaskCache(task)
-
-				ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-				result, err := ag.ExecuteWithContext(ctx, task.ConversationID, task.Input)
-				cancel()
-
-				if err != nil {
-					task.Status = "failed"
-					task.Result = err.Error()
-				} else {
-					task.Status = "done"
-					task.Result = result
-				}
-				database.DB.Save(&task)
-				cache.SetTaskCache(task)
-				wsManager.BroadcastTaskDone(task.ID, task.Result)
-			}
-		}()
+func runTask(task models.Task) {
+	task.Status = "processing"
+	update := database.DB.Model(&task).Update("status", task.Status)
+	if update.Error != nil || update.RowsAffected == 0 {
+		log.Printf("cannot start task %s: %v", task.ID, update.Error)
+		return
 	}
+	cache.SetTaskCache(task)
+	result, err := executeTask(task)
+	if err != nil {
+		task.Status = "failed"
+		task.Result = err.Error()
+	} else {
+		task.Status = "done"
+		task.Result = result
+	}
+	update = database.DB.Model(&task).Select("status", "result").Updates(&task)
+	if update.Error != nil || update.RowsAffected == 0 {
+		log.Printf("cannot finish task %s: %v", task.ID, update.Error)
+		return
+	}
+	cache.SetTaskCache(task)
+	wsManager.BroadcastTaskDone(task.ID, task.Result)
 }
 
-// ========== HTTP 处理器 ==========
+func executeTask(task models.Task) (result string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("task %s panic: %v", task.ID, r)
+			err = errors.New("任务执行异常")
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	result, err = ag.ExecuteWithContext(ctx, task.ConversationID, task.Input)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	return result, err
+}
+
 func handleSubmit(c *gin.Context) {
 	input := c.Query("task")
 	convID := c.Query("conversation_id")
-
 	if input == "" {
 		c.String(400, "请提供 task 参数")
 		return
 	}
-
-	if convID == "" {
-		conv := models.Conversation{
-			ID:        fmt.Sprintf("conv_%d", time.Now().UnixNano()),
-			Title:     truncateString(input, 30),
-			CreatedAt: time.Now(),
-			UpdatedAt: time.Now(),
+	create := convID == ""
+	if create {
+		convID = fmt.Sprintf("conv_%d", time.Now().UnixNano())
+	}
+	task := models.Task{ID: fmt.Sprintf("%d", time.Now().UnixNano()), ConversationID: convID, Input: input, Status: "waiting"}
+	err := pool.submit(task, func(t *models.Task) error {
+		err := database.DB.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			if create {
+				conv := models.Conversation{ID: convID, Title: truncateString(input, 30)}
+				if err := tx.Create(&conv).Error; err != nil {
+					return err
+				}
+			} else {
+				if err := tx.Model(&models.Conversation{}).Where("id = ?", convID).Update("updated_at", time.Now()).Error; err != nil {
+					return err
+				}
+			}
+			return tx.Create(t).Error
+		})
+		if err == nil {
+			cache.SetTaskCache(*t)
 		}
-		database.DB.Create(&conv)
-		convID = conv.ID
-	} else {
-		database.DB.Model(&models.Conversation{}).Where("id = ?", convID).Update("updated_at", time.Now())
+		return err
+	})
+	switch err {
+	case nil:
+		c.JSON(200, gin.H{"task_id": task.ID, "conversation_id": convID})
+	case errPoolFull:
+		c.JSON(429, gin.H{"error": err.Error()})
+	case errPoolClosed:
+		c.JSON(503, gin.H{"error": err.Error()})
+	default:
+		log.Printf("submit task: %v", err)
+		c.JSON(500, gin.H{"error": "任务保存失败"})
 	}
-
-	task := models.Task{
-		ID:             fmt.Sprintf("%d", time.Now().UnixNano()),
-		ConversationID: convID,
-		Input:          input,
-		Status:         "waiting",
-	}
-	database.DB.Create(&task)
-	cache.SetTaskCache(task)
-	taskQueue <- task
-
-	c.JSON(200, gin.H{"task_id": task.ID, "conversation_id": convID})
 }
 
 func handleResult(c *gin.Context) {
@@ -758,7 +780,7 @@ func main() {
 	ag = NewAgent(tasksProcessed, taskDuration)
 	wsManager = websocket.NewManager()
 	go wsManager.Run()
-	startWorker()
+	pool = newTaskPool(5, 100, runTask)
 
 	r := gin.Default()
 	r.Use(CORSMiddleware())
@@ -779,20 +801,26 @@ func main() {
 
 	startMCPServer(r, ag)
 
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-stop
-		log.Println("Shutting down...")
-		close(taskQueue)
-		wg.Wait()
-		os.Exit(0)
-	}()
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
 
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
 	log.Printf("Server started on :%s", port)
-	r.Run(":" + port)
+	srv := &http.Server{Addr: ":" + port, Handler: r}
+	done := make(chan error, 1)
+	go func() { done <- srv.ListenAndServe() }()
+	select {
+	case err := <-done:
+		log.Printf("HTTP server stopped: %v", err)
+	case <-ctx.Done():
+		shutdownCtx, stopHTTP := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("HTTP shutdown: %v", err)
+		}
+		stopHTTP()
+	}
+	pool.stop()
 }
